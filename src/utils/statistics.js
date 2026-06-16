@@ -73,10 +73,13 @@ export function upliftPercent(control, treatment) {
 
 export function zCritical(confidenceLevel = 0.95) {
   const map = {
+    0.70: 1.03643,
+    0.75: 1.15035,
     0.80: 1.28155,
     0.85: 1.43953,
     0.90: 1.64485,
     0.95: 1.95996,
+    0.97: 2.17009,
     0.98: 2.32635,
     0.99: 2.57583
   }

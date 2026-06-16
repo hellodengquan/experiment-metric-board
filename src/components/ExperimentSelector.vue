@@ -86,6 +86,52 @@ function getStatusStyle(status) {
   font-weight: 600;
   color: #374151;
   margin-bottom: 16px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.loading-hint {
+  font-size: 12px;
+  color: #9ca3af;
+  font-weight: 400;
+}
+
+.experiment-card.skel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  cursor: default;
+  pointer-events: none;
+}
+
+.experiment-card.skel:hover {
+  transform: none;
+  border-color: #e5e7eb;
+  background: #fafafa;
+  box-shadow: none;
+}
+
+.skel-line {
+  height: 12px;
+  border-radius: 6px;
+  background: linear-gradient(
+    90deg,
+    #f3f4f6 0%,
+    #e5e7eb 50%,
+    #f3f4f6 100%
+  );
+  background-size: 200% 100%;
+  animation: skel-shimmer 1.4s ease-in-out infinite;
+}
+
+.skel-line.sm { width: 40%; height: 18px; }
+.skel-line.md { width: 80%; height: 16px; }
+.skel-line.lg { width: 100%; height: 28px; }
+
+@keyframes skel-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
 }
 
 .experiment-list {

@@ -1,3 +1,13 @@
+import {
+  cohensD,
+  effectSizeLabel,
+  effectSizeLevel,
+  mean,
+  stdDev,
+  standardError,
+  confidenceInterval
+} from '../utils/statistics.js'
+
 function generateDates(days) {
   const dates = []
   const today = new Date()
@@ -17,6 +27,37 @@ function generateTrend(base, volatility, days, trend = 0) {
     result.push(Number(value.toFixed(2)))
   }
   return result
+}
+
+function enhanceMetricsWithStats(metricsData) {
+  Object.keys(metricsData).forEach(expId => {
+    const metrics = metricsData[expId]
+    metrics.forEach(metric => {
+      const controlGroup = metric.groups.g_control
+      const controlTrend = controlGroup?.trend || []
+      Object.keys(metric.groups).forEach(gid => {
+        const group = metric.groups[gid]
+        if (group.trend && group.trend.length > 1) {
+          const m = mean(group.trend)
+          const se = standardError(group.trend)
+          const ci = confidenceInterval(m, se, 0.95)
+          group.current = Number(m.toFixed(2))
+          group.confInterval = [Number(ci[0].toFixed(2)), Number(ci[1].toFixed(2))]
+        }
+        if (gid !== 'g_control' && controlTrend.length > 1 && group.trend?.length > 1) {
+          const d = cohensD(controlTrend, group.trend)
+          group.effectSize = Number.isNaN(d) ? null : Number(d.toFixed(3))
+          group.effectSizeLabel = effectSizeLabel(d)
+          group.effectSizeLevel = effectSizeLevel(d)
+        } else if (gid === 'g_control') {
+          group.effectSize = null
+          group.effectSizeLabel = '基准'
+          group.effectSizeLevel = 0
+        }
+      })
+    })
+  })
+  return metricsData
 }
 
 const dateLabels = generateDates(14)
@@ -85,7 +126,7 @@ export const experimentGroups = {
   ]
 }
 
-export const coreMetrics = {
+const coreMetrics = {
   exp_001: [
     {
       id: 'ctr',
@@ -444,7 +485,8 @@ export const coreMetrics = {
   ]
 }
 
-export { dateLabels }
+const enhancedMetrics = enhanceMetricsWithStats(coreMetrics)
+export { enhancedMetrics as coreMetrics, dateLabels }
 
 export function getStatusMeta(status) {
   const map = {
