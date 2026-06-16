@@ -1,10 +1,18 @@
 import * as mock from '../data/mockData.js'
 import { cohensD, effectSizeLabel, effectSizeLevel } from '../utils/statistics.js'
+import {
+  getNetworkQualityMonitor,
+  adaptiveBackoffDelay,
+  adaptiveMaxRetries,
+  adaptiveTimeout,
+  NetworkQualityLevel
+} from '../utils/networkQuality.js'
 
 const USE_MOCK = true
 const API_BASE = '/api/v1'
 const DEFAULT_TIMEOUT = 8000
 const MAX_RETRIES = 2
+const DEFAULT_BASE_DELAY = 300
 
 function delay(ms) {
   return new Promise(resolve => setTimeout(resolve, ms))
@@ -19,34 +27,72 @@ function wrapWithMeta(data) {
   }
 }
 
+function _getNetworkPolicy() {
+  try {
+    const monitor = getNetworkQualityMonitor()
+    return monitor.getRequestPolicy()
+  } catch (e) {
+    return { maxRetries: MAX_RETRIES, timeout: DEFAULT_TIMEOUT, streamingDisabled: false }
+  }
+}
+
 async function request(endpoint, options = {}) {
   if (USE_MOCK) {
     return mockRequest(endpoint, options)
   }
-  const controller = new AbortController()
-  const timeoutId = setTimeout(() => controller.abort(), DEFAULT_TIMEOUT)
-  try {
-    const res = await fetch(`${API_BASE}${endpoint}`, {
-      ...options,
-      signal: controller.signal,
-      headers: {
-        'Content-Type': 'application/json',
-        ...(options.headers || {})
+
+  const policy = _getNetworkPolicy()
+  const maxRetries = options.retries ?? policy.maxRetries ?? MAX_RETRIES
+  const timeout = options.timeout ?? policy.timeout ?? DEFAULT_TIMEOUT
+  const baseDelay = options.baseDelay ?? DEFAULT_BASE_DELAY
+  let monitor = null
+
+  try { monitor = getNetworkQualityMonitor() } catch (e) {}
+
+  const _doRequest = async (remainingRetries) => {
+    const controller = new AbortController()
+    const timeoutId = setTimeout(() => controller.abort(), timeout)
+    const startTime = Date.now()
+
+    try {
+      const fetchOptions = {
+        ...options,
+        signal: controller.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          ...(options.compressData !== false && policy.compressData ? { 'Accept-Encoding': 'gzip, deflate' } : {}),
+          ...(options.headers || {})
+        }
       }
-    })
-    clearTimeout(timeoutId)
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}: ${res.statusText}`)
+
+      const res = await fetch(`${API_BASE}${endpoint}`, fetchOptions)
+      clearTimeout(timeoutId)
+      const rtt = Date.now() - startTime
+
+      if (!res.ok) {
+        monitor?.recordRequest(false, rtt)
+        throw new Error(`HTTP ${res.status}: ${res.statusText}`)
+      }
+
+      monitor?.recordRequest(true, rtt)
+      return await res.json()
+    } catch (err) {
+      clearTimeout(timeoutId)
+      const rtt = Date.now() - startTime
+      monitor?.recordRequest(false, rtt)
+
+      if (remainingRetries > 0) {
+        const quality = monitor?.quality ?? NetworkQualityLevel.UNKNOWN
+        const attempt = maxRetries - remainingRetries
+        const wait = adaptiveBackoffDelay(baseDelay, attempt, quality)
+        await delay(wait)
+        return _doRequest(remainingRetries - 1)
+      }
+      throw err
     }
-    return await res.json()
-  } catch (err) {
-    clearTimeout(timeoutId)
-    if (options.retries && options.retries > 0) {
-      await delay(300 * (MAX_RETRIES - options.retries + 1))
-      return request(endpoint, { ...options, retries: options.retries - 1 })
-    }
-    throw err
   }
+
+  return _doRequest(maxRetries)
 }
 
 async function mockRequest(endpoint, options = {}) {

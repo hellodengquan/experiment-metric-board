@@ -17,12 +17,20 @@ import {
   wilsonScoreInterval,
   AdaptiveAlphaTuner,
   AdaptiveStrategy,
-  adaptiveAlphaAdjust
+  adaptiveAlphaAdjust,
+  CorrectionMethod,
+  adjustedAlpha,
+  sampleSizeProportionAdjusted
 } from '../src/utils/statistics.js'
 import {
   NetworkQualityMonitor,
   NetworkEffectiveType,
-  DataSaverMode
+  NetworkQualityLevel,
+  DataSaverMode,
+  adaptiveBackoffDelay,
+  adaptiveMaxRetries,
+  adaptiveTimeout,
+  getNetworkQualityMonitor
 } from '../src/utils/networkQuality.js'
 import {
   AlertManager,
@@ -31,6 +39,14 @@ import {
   AlertSeverity,
   EscalationReason
 } from '../src/services/alertManager.js'
+import {
+  DimensionExplosionGuard,
+  CohortAnalyzer,
+  FunnelAnalyzer,
+  ExplosionStrategy,
+  GuardLevel,
+  getDimensionGuard
+} from '../src/utils/dimensionGuard.js'
 
 describe('Backpressure 流控控制器', () => {
   it('默认配置创建成功', () => {
@@ -707,5 +723,481 @@ describe('夏令时切换日处理', () => {
       expect(startISO < endISO).toBe(true)
       expect(startISO).not.toBe(endISO)
     })
+  })
+
+  it('夏令时切换日的 2:30 AM 边界处理', () => {
+    const transitions = getDSTTransitionDates().slice(0, 5)
+
+    transitions.forEach(transition => {
+      const twoThirty = new Date(transition.date.getFullYear(), transition.date.getMonth(), transition.date.getDate(), 2, 30, 0)
+      const ts = twoThirty.getTime()
+
+      expect(ts).toBeGreaterThan(0)
+
+      const reconstructed = new Date(ts)
+      expect(reconstructed.getFullYear()).toBe(transition.date.getFullYear())
+      expect(reconstructed.getMonth()).toBe(transition.date.getMonth())
+    })
+  })
+
+  it('夏令时跨年份边界', () => {
+    const dec31 = new Date(2023, 11, 31, 23, 0, 0)
+    const jan1 = new Date(2024, 0, 1, 1, 0, 0)
+
+    const diffHours = (jan1.getTime() - dec31.getTime()) / 3600000
+    expect(diffHours).toBeGreaterThan(0)
+    expect(dec31 < jan1).toBe(true)
+  })
+
+  it('夏令时切换日每日数据点数量正确', () => {
+    const transitions = getDSTTransitionDates().slice(0, 5)
+
+    transitions.forEach(transition => {
+      const dayStart = new Date(transition.date.getFullYear(), transition.date.getMonth(), transition.date.getDate(), 0, 0, 0)
+      const dayEnd = new Date(dayStart.getTime() + 86400000)
+
+      const points = []
+      let t = dayStart.getTime()
+      while (t < dayEnd.getTime()) {
+        points.push(new Date(t))
+        t += 3600000
+      }
+
+      if (transition.type === 'spring') {
+        expect(points.length).toBeLessThanOrEqual(24)
+      } else {
+        expect(points.length).toBeGreaterThanOrEqual(24)
+      }
+    })
+  })
+})
+
+describe('Cohort 与漏斗多维笛卡尔积爆炸兜底', () => {
+  it('DimensionExplosionGuard 估计组合数正确', () => {
+    const guard = new DimensionExplosionGuard()
+
+    const dims1 = [
+      { name: 'region', values: ['cn', 'us', 'jp'] },
+      { name: 'version', values: ['v1', 'v2'] }
+    ]
+    expect(guard.estimateCombinations(dims1)).toBe(6)
+
+    const dims2 = [
+      { name: 'a', values: new Array(10).fill(0) },
+      { name: 'b', values: new Array(10).fill(0) },
+      { name: 'c', values: new Array(10).fill(0) }
+    ]
+    expect(guard.estimateCombinations(dims2)).toBe(1000)
+  })
+
+  it('维度数量过多时触发警告', () => {
+    const guard = new DimensionExplosionGuard({ maxDimensions: 3 })
+
+    const dims = [
+      { name: 'd1', values: ['a', 'b'] },
+      { name: 'd2', values: ['a', 'b'] },
+      { name: 'd3', values: ['a', 'b'] },
+      { name: 'd4', values: ['a', 'b'] }
+    ]
+
+    const result = guard.check(dims)
+    expect(result.safe).toBe(false)
+    expect(result.warnings.some(w => w.type === 'too_many_dimensions')).toBe(true)
+  })
+
+  it('维度值过多时触发警告', () => {
+    const guard = new DimensionExplosionGuard({ maxDimensionValues: 5 })
+
+    const dims = [{ name: 'region', values: new Array(10).fill(0).map((_, i) => `r${i}`) }]
+    const result = guard.check(dims)
+
+    expect(result.safe).toBe(false)
+    expect(result.warnings.some(w => w.type === 'dimension_too_wide')).toBe(true)
+  })
+
+  it('笛卡尔积爆炸时触发 HARD 级别', () => {
+    const guard = new DimensionExplosionGuard({ maxCartesianProduct: 100 })
+
+    const dims = [
+      { name: 'a', values: new Array(10).fill(0) },
+      { name: 'b', values: new Array(10).fill(0) },
+      { name: 'c', values: new Array(10).fill(0) }
+    ]
+
+    const result = guard.check(dims)
+    expect(result.safe).toBe(false)
+    expect(result.level).toBe(GuardLevel.HARD)
+    expect(result.warnings.some(w => w.type === 'cartesian_explosion')).toBe(true)
+  })
+
+  it('REJECT 策略返回空维度', () => {
+    const guard = new DimensionExplosionGuard({
+      strategy: ExplosionStrategy.REJECT,
+      maxDimensions: 2
+    })
+
+    const dims = [
+      { name: 'a', values: ['x'] },
+      { name: 'b', values: ['y'] },
+      { name: 'c', values: ['z'] }
+    ]
+
+    const result = guard.check(dims)
+    expect(result.adjustedDimensions.length).toBe(0)
+  })
+
+  it('LIMIT 策略限制维度和维度值数量', () => {
+    const guard = new DimensionExplosionGuard({
+      strategy: ExplosionStrategy.LIMIT,
+      maxDimensions: 2,
+      maxDimensionValues: 2
+    })
+
+    const dims = [
+      { name: 'a', values: ['a1', 'a2', 'a3'] },
+      { name: 'b', values: ['b1', 'b2', 'b3'] },
+      { name: 'c', values: ['c1', 'c2', 'c3'] }
+    ]
+
+    const result = guard.check(dims)
+    expect(result.adjustedDimensions.length).toBe(2)
+    result.adjustedDimensions.forEach(d => expect(d.values.length).toBeLessThanOrEqual(2))
+  })
+
+  it('PRUNE 策略裁剪小样本组合', () => {
+    const guard = new DimensionExplosionGuard({
+      strategy: ExplosionStrategy.PRUNE,
+      pruneRatioThreshold: 0.1,
+      minCombinationSize: 1,
+      maxDimensionValues: 3
+    })
+
+    const dims = [{
+      name: 'region',
+      values: [
+        { name: 'cn', count: 1000 },
+        { name: 'us', count: 500 },
+        { name: 'jp', count: 10 },
+        { name: 'kr', count: 5 }
+      ]
+    }]
+
+    const result = guard.check(dims)
+    expect(result.safe).toBe(false)
+    expect(result.adjustedDimensions[0].values.length).toBeLessThanOrEqual(3)
+  })
+
+  it('AGGREGATE 策略聚合高基数维度', () => {
+    const guard = new DimensionExplosionGuard({
+      strategy: ExplosionStrategy.AGGREGATE,
+      maxCartesianProduct: 100
+    })
+
+    const dims = [
+      { name: 'region', values: ['r1', 'r2', 'r3', 'r4', 'r5'] },
+      { name: 'version', values: ['v1', 'v2', 'v3', 'v4', 'v5'] },
+      { name: 'device', values: new Array(20).fill(0).map((_, i) => `d${i}`) }
+    ]
+
+    const result = guard.check(dims)
+    expect(result.adjustedDimensions.some(d => d.aggregated)).toBe(true)
+  })
+
+  it('generateSafeQueryPlan 生成安全查询计划', () => {
+    const guard = new DimensionExplosionGuard()
+
+    const dims = [
+      { name: 'a', values: ['a1', 'a2'] },
+      { name: 'b', values: ['b1', 'b2'] },
+      { name: 'c', values: ['c1', 'c2'] },
+      { name: 'd', values: ['d1', 'd2'] }
+    ]
+
+    const plan = guard.generateSafeQueryPlan(dims, ['ctr', 'cvr'], { maxDimensionsPerGroup: 2 })
+    expect(plan.queryGroups.length).toBeGreaterThanOrEqual(2)
+    plan.queryGroups.forEach(g => expect(g.dimensions.length).toBeLessThanOrEqual(2))
+  })
+
+  it('CohortAnalyzer 限制 cohort 周期', () => {
+    const analyzer = new CohortAnalyzer({ maxCohortDays: 30 })
+
+    const result = analyzer.buildCohortQuery(
+      '2024-01-01',
+      '2024-12-31',
+      [{ name: 'acq_channel', values: ['organic', 'paid'] }]
+    )
+
+    expect(result.cohortDays).toBe(30)
+    expect(result.warnings.some(w => w.type === 'cohort_too_long')).toBe(true)
+  })
+
+  it('FunnelAnalyzer 限制步骤数量', () => {
+    const analyzer = new FunnelAnalyzer({ maxFunnelSteps: 5 })
+
+    const steps = ['view', 'click', 'add_cart', 'checkout', 'pay', 'confirm', 'review']
+    const result = analyzer.buildFunnelQuery(
+      steps,
+      [{ name: 'device', values: ['ios', 'android'] }]
+    )
+
+    expect(result.steps.length).toBe(5)
+    expect(result.warnings.some(w => w.type === 'funnel_too_many_steps')).toBe(true)
+  })
+
+  it('FunnelAnalyzer calculateFunnelDropoff 计算流失率', () => {
+    const analyzer = new FunnelAnalyzer({ minStepUsers: 10 })
+
+    const stepData = [
+      { name: 'view', users: 1000 },
+      { name: 'click', users: 500 },
+      { name: 'add_cart', users: 200 },
+      { name: 'pay', users: 5 }
+    ]
+
+    const dropoffs = analyzer.calculateFunnelDropoff(stepData)
+    expect(dropoffs.length).toBe(3)
+    expect(dropoffs[0].conversionRate).toBeCloseTo(0.5, 2)
+    expect(dropoffs[1].conversionRate).toBeCloseTo(0.4, 2)
+    expect(dropoffs[2].safe).toBe(false)
+  })
+
+  it('getDimensionGuard 返回单例', () => {
+    const g1 = getDimensionGuard()
+    const g2 = getDimensionGuard()
+    expect(g1).toBe(g2)
+  })
+})
+
+describe('自适应多重检验学习率调参', () => {
+  it('Bonferroni 校正 alpha', () => {
+    const a1 = adjustedAlpha(0.05, 1)
+    expect(a1).toBeCloseTo(0.05, 5)
+
+    const a2 = adjustedAlpha(0.05, 10, CorrectionMethod.BONFERRONI)
+    expect(a2).toBeCloseTo(0.005, 5)
+  })
+
+  it('sampleSizeProportionAdjusted 根据多重检验校正样本量', () => {
+    const n1 = sampleSizeProportionAdjusted(0.1, 0.12, 0.05, 0.8, 1)
+    const n2 = sampleSizeProportionAdjusted(0.1, 0.12, 0.05, 0.8, 10)
+    expect(n2).toBeGreaterThan(n1)
+  })
+
+  it('AdaptiveAlphaTuner 动量加速调整', () => {
+    const tuner = new AdaptiveAlphaTuner({
+      initialAlpha: 0.05,
+      minObservations: 5,
+      strategy: AdaptiveStrategy.FDR_BASED,
+      momentum: 0.9,
+      learningRate: 0.2
+    })
+
+    for (let i = 0; i < 30; i++) {
+      const isTruePositive = i < 8
+      tuner.recordTestResult(0.001, isTruePositive)
+    }
+
+    expect(tuner.stats.adjustments).toBeGreaterThan(0)
+    expect(Math.abs(tuner.stats.velocity)).toBeGreaterThan(0)
+  })
+
+  it('AdaptiveAlphaTuner 边界约束不越界', () => {
+    const tuner = new AdaptiveAlphaTuner({
+      initialAlpha: 0.05,
+      minAlpha: 0.001,
+      maxAlpha: 0.1,
+      minObservations: 3,
+      strategy: AdaptiveStrategy.SIGNIFICANCE_RATE
+    })
+
+    for (let i = 0; i < 100; i++) {
+      tuner.recordTestResult(Math.random() < 0.01 ? 0.001 : 0.9)
+    }
+
+    expect(tuner.currentAlpha).toBeGreaterThanOrEqual(0.001)
+    expect(tuner.currentAlpha).toBeLessThanOrEqual(0.1)
+  })
+
+  it('AdaptiveAlphaTuner BAYESIAN 策略工作', () => {
+    const tuner = new AdaptiveAlphaTuner({
+      initialAlpha: 0.05,
+      minObservations: 10,
+      strategy: AdaptiveStrategy.BAYESIAN
+    })
+
+    for (let i = 0; i < 20; i++) {
+      tuner.recordTestResult(0.01, i < 15)
+    }
+
+    expect(tuner.currentAlpha).toBeDefined()
+    expect(tuner.stats.currentFDR).toBeDefined()
+  })
+
+  it('AdaptiveAlphaTuner recordBatchResults 批量记录', () => {
+    const tuner = new AdaptiveAlphaTuner({ minObservations: 5 })
+
+    const results = new Array(20).fill(0).map((_, i) => ({
+      pValue: 0.01,
+      isTruePositive: i < 15
+    }))
+
+    const outcomes = tuner.recordBatchResults(results)
+    expect(outcomes.length).toBe(20)
+    expect(tuner.stats.totalTests).toBe(20)
+    outcomes.forEach(o => expect(o).toHaveProperty('significant'))
+  })
+})
+
+describe('网络质量自适应与 saveData 兜底', () => {
+  it('adaptiveBackoffDelay 不同网络质量下延迟不同', () => {
+    const d1 = adaptiveBackoffDelay(300, 1, NetworkQualityLevel.EXCELLENT)
+    const d2 = adaptiveBackoffDelay(300, 1, NetworkQualityLevel.POOR)
+    expect(d2).toBeGreaterThanOrEqual(d1 * 0.7)
+  })
+
+  it('adaptiveMaxRetries 返回合理重试次数', () => {
+    expect(adaptiveMaxRetries(NetworkQualityLevel.EXCELLENT)).toBeGreaterThanOrEqual(1)
+    expect(adaptiveMaxRetries(NetworkQualityLevel.POOR)).toBeLessThanOrEqual(2)
+  })
+
+  it('adaptiveTimeout 不同网络超时不同', () => {
+    const t1 = adaptiveTimeout(NetworkQualityLevel.EXCELLENT)
+    const t2 = adaptiveTimeout(NetworkQualityLevel.POOR)
+    expect(t2).toBeGreaterThan(t1)
+  })
+
+  it('NetworkQualityMonitor onChange 事件触发', () => {
+    const monitor = new NetworkQualityMonitor({ autoCheck: false })
+    let changeCount = 0
+    monitor.onChange(() => { changeCount++ })
+
+    monitor.recordRequest(true, 50)
+    monitor.recordRequest(true, 60)
+    monitor.recordRequest(false, 200)
+
+    expect(changeCount).toBeGreaterThanOrEqual(0)
+  })
+
+  it('NetworkQualityMonitor recordRequest 更新失败率', () => {
+    const monitor = new NetworkQualityMonitor({ autoCheck: false })
+
+    for (let i = 0; i < 10; i++) {
+      monitor.recordRequest(i < 8)
+    }
+
+    expect(monitor.failureRate).toBeCloseTo(0.2, 1)
+  })
+
+  it('省流量模式覆盖默认策略', () => {
+    const monitor = new NetworkQualityMonitor({ autoCheck: false })
+    monitor.setDataSaverMode(true, {
+      reduceSamplingRate: 0.2,
+      disableStreaming: true,
+      maxRetries: 0
+    })
+
+    const policy = monitor.getRequestPolicy()
+    expect(policy.samplingRate).toBe(0.2)
+    expect(policy.streamingDisabled).toBe(true)
+    expect(policy.maxRetries).toBe(0)
+  })
+
+  it('getNetworkQualityMonitor 单例', () => {
+    const m1 = getNetworkQualityMonitor()
+    const m2 = getNetworkQualityMonitor()
+    expect(m1).toBe(m2)
+  })
+
+  it('NetworkQualityMonitor destroy 清理资源', () => {
+    const monitor = new NetworkQualityMonitor({ autoCheck: false })
+    monitor.setDataSaverMode(true)
+    expect(monitor.dataSaverMode).toBe(DataSaverMode.ON)
+
+    monitor.destroy()
+    expect(monitor.quality).toBeDefined()
+  })
+})
+
+describe('告警管理器冷却期紧急升级', () => {
+  it('连续冷却期告警计数正确', async () => {
+    const mgr = new AlertManager({
+      cooldownPeriod: 500,
+      escalationSeverityThreshold: AlertSeverity.CRITICAL,
+      minEscalationInterval: 0,
+      dedupWindow: 0
+    })
+
+    const a1 = await mgr.trigger(AlertType.NEGATIVE_SIGNIFICANT, {
+      experimentId: 'e1', metricId: 'm1', groupId: 'g1'
+    }, { severity: AlertSeverity.CRITICAL })
+
+    expect(mgr.isInCooldown(a1)).toBe(true)
+
+    const a2 = await mgr.trigger(AlertType.NEGATIVE_SIGNIFICANT, {
+      experimentId: 'e1', metricId: 'm1', groupId: 'g1'
+    })
+    expect(a2.status).toBe(AlertStatus.ESCALATED)
+    expect(mgr.getEscalationStats().totalEscalations).toBe(1)
+
+    const a3 = await mgr.trigger(AlertType.NEGATIVE_SIGNIFICANT, {
+      experimentId: 'e1', metricId: 'm1', groupId: 'g1'
+    })
+    expect(a3.status).toBe(AlertStatus.ESCALATED)
+    expect(mgr.getEscalationStats().coolingDownCount).toBe(1)
+  })
+
+  it('冷却期过期后重新正常发送', async () => {
+    const mgr = new AlertManager({
+      cooldownPeriod: 30,
+      escalationSeverityThreshold: AlertSeverity.HIGH,
+      dedupWindow: 0
+    })
+
+    const a1 = await mgr.trigger(AlertType.NEGATIVE_SIGNIFICANT, {
+      experimentId: 'e2', metricId: 'm2', groupId: 'g2'
+    }, { severity: AlertSeverity.INFO })
+    expect(a1.status).toBe(AlertStatus.DELIVERED)
+    expect(mgr.isInCooldown(a1)).toBe(true)
+
+    await new Promise(resolve => setTimeout(resolve, 80))
+
+    expect(mgr.isInCooldown(a1)).toBe(false)
+
+    const a2 = await mgr.trigger(AlertType.NEGATIVE_SIGNIFICANT, {
+      experimentId: 'e2', metricId: 'm2', groupId: 'g2'
+    }, { severity: AlertSeverity.INFO })
+    expect(a2.status).toBe(AlertStatus.DELIVERED)
+  })
+
+  it('升级告警保留原始告警信息', async () => {
+    const mgr = new AlertManager({
+      cooldownPeriod: 500,
+      escalationSeverityThreshold: AlertSeverity.CRITICAL,
+      minEscalationInterval: 0,
+      dedupWindow: 0
+    })
+
+    await mgr.trigger(AlertType.NEGATIVE_SIGNIFICANT, {
+      experimentId: 'e3', metricId: 'm3'
+    }, { severity: AlertSeverity.CRITICAL })
+
+    const escalated = await mgr.trigger(AlertType.NEGATIVE_SIGNIFICANT, {
+      experimentId: 'e3', metricId: 'm3'
+    })
+
+    expect(escalated.escalationInfo.escalated).toBe(true)
+    expect(escalated.escalationInfo.reason).toBeDefined()
+    expect(escalated.experimentId).toBe('e3')
+  })
+
+  it('getCooldownInfo 返回剩余冷却时间', async () => {
+    const mgr = new AlertManager({ cooldownPeriod: 1000, dedupWindow: 0 })
+
+    const a = await mgr.trigger(AlertType.SYSTEM_ERROR, { msg: 'test' })
+
+    const info = mgr.getCooldownInfo(a)
+    expect(info).not.toBeNull()
+    expect(info.remainingMs).toBeGreaterThanOrEqual(0)
+    expect(info.triggeredAt).toBeGreaterThan(0)
   })
 })

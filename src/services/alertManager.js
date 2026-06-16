@@ -251,7 +251,7 @@ export class AlertManager {
 
     if (!bypassAll && this.config.cooldownPeriod > 0) {
       const cooldownInfo = this.getCooldownInfo(alert)
-      if (cooldownInfo) {
+      if (cooldownInfo && cooldownInfo.remainingMs > 0) {
         alert.status = AlertStatus.COOLING_DOWN
         alert.cooldownInfo = cooldownInfo
 
@@ -269,6 +269,10 @@ export class AlertManager {
 
         this._recordAlert(alert)
         return alert
+      }
+
+      if (cooldownInfo && cooldownInfo.remainingMs === 0) {
+        this._coolingDownAlerts.delete(alert.dedupKey)
       }
     }
 
