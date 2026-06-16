@@ -3,7 +3,9 @@ export const AlertType = {
   POSITIVE_SIGNIFICANT: 'positive_significant',
   SAMPLE_INSUFFICIENT: 'sample_insufficient',
   DAILY_SUMMARY: 'daily_summary',
-  TRAFFIC_ANOMALY: 'traffic_anomaly'
+  TRAFFIC_ANOMALY: 'traffic_anomaly',
+  SYSTEM_ERROR: 'system_error',
+  DATA_QUALITY: 'data_quality'
 }
 
 export const AlertStatus = {
@@ -12,7 +14,25 @@ export const AlertStatus = {
   SUPPRESSED: 'suppressed',
   THROTTLED: 'throttled',
   DELIVERED: 'delivered',
-  FAILED: 'failed'
+  FAILED: 'failed',
+  ESCALATED: 'escalated',
+  COOLING_DOWN: 'cooling_down'
+}
+
+export const AlertSeverity = {
+  CRITICAL: 'critical',
+  HIGH: 'high',
+  WARNING: 'warning',
+  INFO: 'info',
+  LOW: 'low'
+}
+
+export const EscalationReason = {
+  COOLDOWN_BYPASS: 'cooldown_bypass',
+  THROTTLE_BYPASS: 'throttle_bypass',
+  SUPPRESS_BYPASS: 'suppress_bypass',
+  MANUAL: 'manual',
+  AUTOMATIC: 'automatic'
 }
 
 export class AlertManager {
@@ -24,6 +44,12 @@ export class AlertManager {
       maxHistory: config.maxHistory ?? 100,
       suppressRules: config.suppressRules ?? [],
       webhookTimeout: config.webhookTimeout ?? 5000,
+      enableEscalation: config.enableEscalation ?? true,
+      escalationSeverityThreshold: config.escalationSeverityThreshold ?? AlertSeverity.CRITICAL,
+      escalationWebhooks: config.escalationWebhooks ?? [],
+      cooldownPeriod: config.cooldownPeriod ?? 0,
+      minEscalationInterval: config.minEscalationInterval ?? 300000,
+      autoEscalationRules: config.autoEscalationRules ?? [],
       ...config
     }
     this._history = []
@@ -31,11 +57,21 @@ export class AlertManager {
     this._throttleCounts = new Map()
     this._listeners = new Set()
     this._webhookUrls = new Set()
+    this._escalationWebhooks = new Set(this.config.escalationWebhooks)
+    this._lastEscalationAt = 0
+    this._escalationCount = 0
+    this._coolingDownAlerts = new Map()
+    this._triggerLock = Promise.resolve()
   }
 
   addWebhook(url) {
     this._webhookUrls.add(url)
     return () => this._webhookUrls.delete(url)
+  }
+
+  addEscalationWebhook(url) {
+    this._escalationWebhooks.add(url)
+    return () => this._escalationWebhooks.delete(url)
   }
 
   removeWebhook(url) {
@@ -50,34 +86,251 @@ export class AlertManager {
     }
   }
 
+  addAutoEscalationRule(rule) {
+    this.config.autoEscalationRules.push(rule)
+    return () => {
+      const idx = this.config.autoEscalationRules.indexOf(rule)
+      if (idx >= 0) this.config.autoEscalationRules.splice(idx, 1)
+    }
+  }
+
   onAlert(handler) {
     this._listeners.add(handler)
     return () => this._listeners.delete(handler)
   }
 
+  isInCooldown(alert) {
+    const existing = this._coolingDownAlerts.get(alert.dedupKey)
+    if (!existing) return false
+    return (Date.now() - existing.triggeredAt) < this.config.cooldownPeriod
+  }
+
+  getCooldownInfo(alert) {
+    const existing = this._coolingDownAlerts.get(alert.dedupKey)
+    if (!existing) return null
+    const remaining = Math.max(0, this.config.cooldownPeriod - (Date.now() - existing.triggeredAt))
+    return {
+      remainingMs: remaining,
+      remainingSeconds: Math.ceil(remaining / 1000),
+      triggeredAt: existing.triggeredAt,
+      escalationCount: existing.escalationCount || 0
+    }
+  }
+
+  shouldAutoEscalate(alert, checkResult, context = {}) {
+    if (!this.config.enableEscalation) return false
+
+    const severityOrder = [AlertSeverity.LOW, AlertSeverity.INFO, AlertSeverity.WARNING, AlertSeverity.HIGH, AlertSeverity.CRITICAL]
+    const alertSeverityIndex = severityOrder.indexOf(alert.severity)
+    const thresholdIndex = severityOrder.indexOf(this.config.escalationSeverityThreshold)
+
+    if (context.isCooldown && this.config.cooldownPeriod > 0 && alertSeverityIndex >= thresholdIndex) {
+      return true
+    }
+
+    if (context.isDedup && this.config.dedupWindow > 0 && alertSeverityIndex >= thresholdIndex && checkResult?.info?.count >= 3) {
+      return true
+    }
+
+    if (context.isSuppress && this.config.suppressRules?.length > 0 && alertSeverityIndex >= thresholdIndex) {
+      return false
+    }
+
+    if (context.isThrottle && this.config.throttleLimit > 0 && alertSeverityIndex >= thresholdIndex) {
+      return false
+    }
+
+    for (const rule of this.config.autoEscalationRules) {
+      if (this._matchEscalationRule(rule, alert, checkResult)) {
+        return true
+      }
+    }
+
+    return false
+  }
+
+  _matchEscalationRule(rule, alert, checkResult) {
+    if (rule.types && !rule.types.includes(alert.type)) return false
+    if (rule.minSeverity) {
+      const severityOrder = [AlertSeverity.LOW, AlertSeverity.INFO, AlertSeverity.WARNING, AlertSeverity.HIGH, AlertSeverity.CRITICAL]
+      if (severityOrder.indexOf(alert.severity) < severityOrder.indexOf(rule.minSeverity)) return false
+    }
+    if (rule.experimentIds && !rule.experimentIds.includes(alert.experimentId)) return false
+    if (rule.duplicateCountThreshold && checkResult?.info?.count < rule.duplicateCountThreshold) return false
+    if (rule.customCondition && typeof rule.customCondition === 'function') {
+      return rule.customCondition(alert, checkResult)
+    }
+    return true
+  }
+
+  async escalate(alert, reason = EscalationReason.MANUAL, bypassChecks = false) {
+    if (!this.config.enableEscalation && !bypassChecks) {
+      return { success: false, reason: 'escalation_disabled' }
+    }
+
+    const now = Date.now()
+    if (!bypassChecks && (now - this._lastEscalationAt) < this.config.minEscalationInterval) {
+      return {
+        success: false,
+        reason: 'rate_limited',
+        retryAfterMs: this.config.minEscalationInterval - (now - this._lastEscalationAt)
+      }
+    }
+
+    const escalation = {
+      ...alert,
+      id: `escalation_${now}_${Math.random().toString(36).slice(2, 9)}`,
+      originalAlertId: alert.id,
+      escalationReason: reason,
+      escalatedAt: now,
+      escalationNumber: ++this._escalationCount,
+      status: AlertStatus.ESCALATED
+    }
+
+    try {
+      await this._deliverEscalation(escalation)
+      this._lastEscalationAt = now
+      this._coolingDownAlerts.set(alert.dedupKey, {
+        triggeredAt: now,
+        escalationCount: (this._coolingDownAlerts.get(alert.dedupKey)?.escalationCount || 0) + 1
+      })
+      this._recordAlert(escalation)
+      this._notifyListeners(escalation)
+      return { success: true, escalation }
+    } catch (e) {
+      escalation.status = AlertStatus.FAILED
+      escalation.error = e.message
+      this._recordAlert(escalation)
+      return { success: false, reason: 'delivery_failed', error: e.message }
+    }
+  }
+
+  async _deliverEscalation(escalation) {
+    const allWebhooks = new Set([...this._webhookUrls, ...this._escalationWebhooks])
+    const results = []
+
+    for (const url of allWebhooks) {
+      try {
+        const controller = new AbortController()
+        const timeoutId = setTimeout(() => controller.abort(), this.config.webhookTimeout * 2)
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Alert-Escalation': 'true',
+            'X-Escalation-Reason': escalation.escalationReason
+          },
+          body: JSON.stringify(escalation),
+          signal: controller.signal
+        })
+        clearTimeout(timeoutId)
+        results.push({ url, ok: res.ok, status: res.status })
+      } catch (e) {
+        results.push({ url, ok: false, error: e.message })
+      }
+    }
+
+    escalation.deliveryResults = results
+
+    const allFailed = results.length > 0 && results.every(r => !r.ok)
+    if (allFailed) {
+      throw new Error('All escalation webhooks failed')
+    }
+  }
+
   async trigger(type, payload, options = {}) {
     const alert = this._createAlert(type, payload, options)
+    const bypassAll = options.bypassCooling ?? options.urgent ?? false
+
+    const result = this._triggerLock.then(() => this._triggerInternal(alert, bypassAll, options))
+    this._triggerLock = result.catch(() => {})
+    return result
+  }
+
+  async _triggerInternal(alert, bypassAll, options) {
+
+    if (!bypassAll && this.config.cooldownPeriod > 0) {
+      const cooldownInfo = this.getCooldownInfo(alert)
+      if (cooldownInfo) {
+        alert.status = AlertStatus.COOLING_DOWN
+        alert.cooldownInfo = cooldownInfo
+
+        if (this.shouldAutoEscalate(alert, null, { isCooldown: true }) && !options.preventEscalation) {
+          const escalateResult = await this.escalate(alert, EscalationReason.COOLDOWN_BYPASS, true)
+          if (escalateResult.success) {
+            alert.escalationInfo = {
+              escalated: true,
+              reason: EscalationReason.COOLDOWN_BYPASS,
+              escalationId: escalateResult.escalation.id
+            }
+            alert.status = AlertStatus.ESCALATED
+          }
+        }
+
+        this._recordAlert(alert)
+        return alert
+      }
+    }
 
     const dedupResult = this._checkDedup(alert)
     if (dedupResult.isDuplicate) {
       alert.status = AlertStatus.DEDUPED
       alert.dedupInfo = dedupResult.info
+
+      if (!bypassAll && this.shouldAutoEscalate(alert, dedupResult, { isDedup: true }) && !options.preventEscalation) {
+        const escalateResult = await this.escalate(alert, EscalationReason.AUTOMATIC, false)
+        if (escalateResult.success) {
+          alert.escalationInfo = {
+            escalated: true,
+            reason: EscalationReason.AUTOMATIC,
+            escalationId: escalateResult.escalation.id
+          }
+          alert.status = AlertStatus.ESCALATED
+        }
+      }
+
       this._recordAlert(alert)
       return alert
     }
 
     const suppressResult = this._checkSuppress(alert)
-    if (suppressResult.suppressed) {
+    if (suppressResult.suppressed && !bypassAll) {
       alert.status = AlertStatus.SUPPRESSED
       alert.suppressInfo = suppressResult.info
+
+      if (this.shouldAutoEscalate(alert, suppressResult, { isSuppress: true }) && !options.preventEscalation) {
+        const escalateResult = await this.escalate(alert, EscalationReason.SUPPRESS_BYPASS, true)
+        if (escalateResult.success) {
+          alert.escalationInfo = {
+            escalated: true,
+            reason: EscalationReason.SUPPRESS_BYPASS,
+            escalationId: escalateResult.escalation.id
+          }
+          alert.status = AlertStatus.ESCALATED
+        }
+      }
+
       this._recordAlert(alert)
       return alert
     }
 
     const throttleResult = this._checkThrottle(alert)
-    if (throttleResult.throttled) {
+    if (throttleResult.throttled && !bypassAll) {
       alert.status = AlertStatus.THROTTLED
       alert.throttleInfo = throttleResult.info
+
+      if (this.shouldAutoEscalate(alert, throttleResult, { isThrottle: true }) && !options.preventEscalation) {
+        const escalateResult = await this.escalate(alert, EscalationReason.THROTTLE_BYPASS, true)
+        if (escalateResult.success) {
+          alert.escalationInfo = {
+            escalated: true,
+            reason: EscalationReason.THROTTLE_BYPASS,
+            escalationId: escalateResult.escalation.id
+          }
+          alert.status = AlertStatus.ESCALATED
+        }
+      }
+
       this._recordAlert(alert)
       return alert
     }
@@ -85,6 +338,13 @@ export class AlertManager {
     try {
       await this._deliverAlert(alert)
       alert.status = AlertStatus.DELIVERED
+
+      if (!bypassAll && this.config.cooldownPeriod > 0) {
+        this._coolingDownAlerts.set(alert.dedupKey, {
+          triggeredAt: Date.now(),
+          escalationCount: 0
+        })
+      }
     } catch (e) {
       alert.status = AlertStatus.FAILED
       alert.error = e.message
@@ -302,12 +562,26 @@ export class AlertManager {
     this._history = []
     this._activeAlerts.clear()
     this._throttleCounts.clear()
+    this._coolingDownAlerts.clear()
+    this._lastEscalationAt = 0
+    this._escalationCount = 0
+  }
+
+  getEscalationStats() {
+    return {
+      totalEscalations: this._escalationCount,
+      lastEscalationAt: this._lastEscalationAt,
+      coolingDownCount: this._coolingDownAlerts.size,
+      escalationWebhooks: this._escalationWebhooks.size,
+      minEscalationInterval: this.config.minEscalationInterval
+    }
   }
 
   destroy() {
     this.clearHistory()
     this._listeners.clear()
     this._webhookUrls.clear()
+    this._escalationWebhooks.clear()
   }
 }
 

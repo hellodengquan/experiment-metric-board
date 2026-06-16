@@ -112,14 +112,51 @@ export function confidenceInterval(meanVal, se, confidenceLevel = 0.95) {
 }
 
 export function wilsonScoreInterval(successes, n, confidenceLevel = 0.95) {
-  if (n <= 0 || successes < 0 || successes > n) return [NaN, NaN]
+  if (n === 0) {
+    return [0, 1]
+  }
+
+  if (successes < 0 || successes > n || Number.isNaN(successes) || Number.isNaN(n)) {
+    return [NaN, NaN]
+  }
+
+  if (n < 0) {
+    return [NaN, NaN]
+  }
+
   const z = zCritical(confidenceLevel)
   const zSq = z * z
+
+  if (successes === 0) {
+    const lower = 0
+    const upper = 1 - Math.pow((1 - confidenceLevel), 1 / n)
+    return [lower, Math.min(1, upper)]
+  }
+
+  if (successes === n) {
+    const upper = 1
+    const lower = Math.pow((1 - confidenceLevel), 1 / n)
+    return [Math.max(0, lower), upper]
+  }
+
   const pHat = successes / n
   const denominator = 1 + zSq / n
   const center = (pHat + zSq / (2 * n)) / denominator
   const halfWidth = (z * Math.sqrt(pHat * (1 - pHat) / n + zSq / (4 * n * n))) / denominator
-  return [center - halfWidth, center + halfWidth]
+
+  let lower = center - halfWidth
+  let upper = center + halfWidth
+
+  lower = Math.max(0, lower)
+  upper = Math.min(1, upper)
+
+  if (lower === upper) {
+    const epsilon = 1e-6
+    lower = Math.max(0, lower - epsilon)
+    upper = Math.min(1, upper + epsilon)
+  }
+
+  return [lower, upper]
 }
 
 const SMALL_SAMPLE_THRESHOLD = 30
@@ -285,4 +322,313 @@ export function minimalDetectableEffectAdjusted(n, sigma, alpha = 0.05, power = 
 export function minimalDetectableEffectProportionAdjusted(n, p, alpha = 0.05, power = 0.8, numTests = 1, method = CorrectionMethod.BONFERRONI) {
   const adjAlpha = adjustedAlpha(alpha, numTests, method)
   return minimalDetectableEffectProportion(n, p, adjAlpha, power)
+}
+
+export const AdaptiveStrategy = {
+  P_VALUE_BASED: 'p_value_based',
+  FDR_BASED: 'fdr_based',
+  SIGNIFICANCE_RATE: 'significance_rate',
+  BAYESIAN: 'bayesian'
+}
+
+export class AdaptiveAlphaTuner {
+  constructor(options = {}) {
+    this.config = {
+      initialAlpha: options.initialAlpha ?? 0.05,
+      minAlpha: options.minAlpha ?? 0.001,
+      maxAlpha: options.maxAlpha ?? 0.1,
+      targetFDR: options.targetFDR ?? 0.05,
+      learningRate: options.learningRate ?? 0.1,
+      momentum: options.momentum ?? 0.7,
+      strategy: options.strategy ?? AdaptiveStrategy.FDR_BASED,
+      windowSize: options.windowSize ?? 100,
+      minObservations: options.minObservations ?? 20,
+      adaptiveLearningRate: options.adaptiveLearningRate ?? true,
+      ...options
+    }
+
+    this._currentAlpha = this.config.initialAlpha
+    this._velocity = 0
+    this._history = []
+    this._consecutiveAdjustments = 0
+    this._lastAdjustment = null
+    this._stats = {
+      totalTests: 0,
+      significantCount: 0,
+      adjustments: 0,
+      currentFDR: null,
+      observedSignificanceRate: null
+    }
+  }
+
+  get currentAlpha() {
+    return this._currentAlpha
+  }
+
+  get stats() {
+    return { ...this._stats, currentAlpha: this._currentAlpha, velocity: this._velocity }
+  }
+
+  get history() {
+    return [...this._history]
+  }
+
+  recordTestResult(pValue, isTruePositive = null, metadata = {}) {
+    const record = {
+      pValue,
+      significant: pValue < this._currentAlpha,
+      isTruePositive,
+      timestamp: Date.now(),
+      metadata
+    }
+
+    this._history.push(record)
+    this._stats.totalTests++
+
+    if (record.significant) {
+      this._stats.significantCount++
+    }
+
+    if (this._history.length > this.config.windowSize) {
+      this._history.shift()
+    }
+
+    this._updateStats()
+
+    if (this._history.length >= this.config.minObservations) {
+      this._adjustAlpha()
+    }
+
+    return {
+      significant: record.significant,
+      currentAlpha: this._currentAlpha,
+      adjusted: this._lastAdjustment !== null
+    }
+  }
+
+  recordBatchResults(results) {
+    const outcomes = []
+    results.forEach(r => {
+      outcomes.push(this.recordTestResult(r.pValue, r.isTruePositive, r.metadata))
+    })
+    return outcomes
+  }
+
+  _updateStats() {
+    const recent = this._history.slice(-this.config.windowSize)
+
+    if (recent.length > 0) {
+      this._stats.observedSignificanceRate = recent.filter(r => r.significant).length / recent.length
+
+      const knownTruth = recent.filter(r => r.isTruePositive !== null)
+      if (knownTruth.length > 0) {
+        const falsePositives = knownTruth.filter(r => r.significant && r.isTruePositive === false).length
+        const totalSignificant = knownTruth.filter(r => r.significant).length
+        this._stats.currentFDR = totalSignificant > 0 ? falsePositives / totalSignificant : 0
+      }
+    }
+  }
+
+  _adjustAlpha() {
+    const strategy = this.config.strategy
+    let gradient = 0
+
+    switch (strategy) {
+      case AdaptiveStrategy.P_VALUE_BASED:
+        gradient = this._pValueBasedGradient()
+        break
+
+      case AdaptiveStrategy.FDR_BASED:
+        gradient = this._fdrBasedGradient()
+        break
+
+      case AdaptiveStrategy.SIGNIFICANCE_RATE:
+        gradient = this._significanceRateGradient()
+        break
+
+      case AdaptiveStrategy.BAYESIAN:
+        gradient = this._bayesianGradient()
+        break
+    }
+
+    if (gradient !== 0) {
+      this._applyGradient(gradient)
+    }
+  }
+
+  _pValueBasedGradient() {
+    const recent = this._history.slice(-this.config.windowSize)
+    const medianP = this._median(recent.map(r => r.pValue))
+    const target = this._currentAlpha * 0.5
+
+    if (medianP < target * 0.3) {
+      return -0.1
+    } else if (medianP < target * 0.7) {
+      return -0.05
+    } else if (medianP > target * 1.5) {
+      return 0.1
+    } else if (medianP > target * 1.2) {
+      return 0.05
+    }
+    return 0
+  }
+
+  _fdrBasedGradient() {
+    if (this._stats.currentFDR === null) return 0
+
+    const fdr = this._stats.currentFDR
+    const target = this.config.targetFDR
+
+    if (fdr > target * 1.5) {
+      return -0.15
+    } else if (fdr > target * 1.2) {
+      return -0.08
+    } else if (fdr < target * 0.3) {
+      return 0.1
+    } else if (fdr < target * 0.6) {
+      return 0.05
+    }
+    return 0
+  }
+
+  _significanceRateGradient() {
+    const rate = this._stats.observedSignificanceRate
+    const expectedRate = this._currentAlpha
+
+    if (rate > expectedRate * 2) {
+      return -0.12
+    } else if (rate > expectedRate * 1.5) {
+      return -0.06
+    } else if (rate < expectedRate * 0.3) {
+      return 0.08
+    } else if (rate < expectedRate * 0.5) {
+      return 0.04
+    }
+    return 0
+  }
+
+  _bayesianGradient() {
+    const recent = this._history.slice(-this.config.windowSize)
+    const significant = recent.filter(r => r.significant).length
+    const n = recent.length
+
+    const alphaPrior = 1
+    const betaPrior = 1
+    const posteriorAlpha = alphaPrior + significant
+    const posteriorBeta = betaPrior + n - significant
+
+    const expectedRate = posteriorAlpha / (posteriorAlpha + posteriorBeta)
+    const target = this._currentAlpha
+
+    if (expectedRate > target * 1.3) {
+      return -0.1
+    } else if (expectedRate < target * 0.7) {
+      return 0.08
+    }
+    return 0
+  }
+
+  _applyGradient(gradient) {
+    let learningRate = this.config.learningRate
+
+    if (this.config.adaptiveLearningRate) {
+      if (Math.abs(this._velocity) > 0.05 && Math.sign(gradient) === Math.sign(this._velocity)) {
+        learningRate *= 1.2
+      } else if (Math.sign(gradient) !== Math.sign(this._velocity) && this._velocity !== 0) {
+        learningRate *= 0.5
+        this._velocity *= 0.5
+      }
+    }
+
+    this._velocity = this.config.momentum * this._velocity + (1 - this.config.momentum) * gradient
+
+    const maxChange = this.config.initialAlpha * 0.05
+    const change = Math.max(-maxChange, Math.min(maxChange, this._velocity * learningRate))
+
+    const newAlpha = this._currentAlpha + change
+    const clampedAlpha = Math.max(this.config.minAlpha, Math.min(this.config.maxAlpha, newAlpha))
+
+    if (clampedAlpha !== this._currentAlpha) {
+      this._lastAdjustment = {
+        from: this._currentAlpha,
+        to: clampedAlpha,
+        gradient,
+        velocity: this._velocity,
+        timestamp: Date.now()
+      }
+      this._currentAlpha = clampedAlpha
+      this._consecutiveAdjustments++
+      this._stats.adjustments++
+    } else {
+      this._consecutiveAdjustments = 0
+    }
+  }
+
+  _median(arr) {
+    if (!arr.length) return 0
+    const sorted = [...arr].sort((a, b) => a - b)
+    const mid = Math.floor(sorted.length / 2)
+    return sorted.length % 2 !== 0 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2
+  }
+
+  reset() {
+    this._currentAlpha = this.config.initialAlpha
+    this._velocity = 0
+    this._history = []
+    this._consecutiveAdjustments = 0
+    this._lastAdjustment = null
+    this._stats = {
+      totalTests: 0,
+      significantCount: 0,
+      adjustments: 0,
+      currentFDR: null,
+      observedSignificanceRate: null
+    }
+  }
+
+  getSuggestedSampleSize(baseSize, numTests = 1) {
+    const adjustedAlpha = adjustedAlpha(this._currentAlpha, numTests, CorrectionMethod.BONFERRONI)
+    const alphaRatio = this.config.initialAlpha / adjustedAlpha
+    return Math.ceil(baseSize * Math.sqrt(alphaRatio))
+  }
+}
+
+export function createAdaptiveTuner(options) {
+  return new AdaptiveAlphaTuner(options)
+}
+
+export function adaptiveAlphaAdjust(historicalPValues, targetFDR = 0.05) {
+  if (!Array.isArray(historicalPValues) || historicalPValues.length === 0) {
+    return { alpha: 0.05, method: 'default', confidence: 'low' }
+  }
+
+  const sorted = [...historicalPValues].sort((a, b) => a - b)
+  const m = sorted.length
+
+  let maxK = 0
+  for (let k = m; k >= 1; k--) {
+    if (sorted[k - 1] <= (k / m) * targetFDR) {
+      maxK = k
+      break
+    }
+  }
+
+  if (maxK > 0) {
+    const pi0 = Math.min(1, (m - maxK + 1) / (m * (1 - targetFDR)))
+    const adjustedAlpha = targetFDR / pi0
+    return {
+      alpha: Math.max(0.001, Math.min(0.1, adjustedAlpha)),
+      method: 'adaptive_pi0',
+      pi0,
+      significantTests: maxK,
+      confidence: m >= 50 ? 'high' : 'medium'
+    }
+  }
+
+  return {
+    alpha: 0.05,
+    method: 'conservative',
+    confidence: 'low',
+    note: 'No significant tests found in historical data'
+  }
 }

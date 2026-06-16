@@ -130,7 +130,15 @@
 
       <div class="config-section">
         <div class="section-header-row">
-          <div class="section-label">用户属性细粒度切分</div>
+          <div class="section-label">
+            用户属性细粒度切分
+            <span v-if="piiDetected" class="pii-badge" title="检测到潜在 PII 字段，已自动脱敏">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="pii-icon">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+              </svg>
+              PII 保护中
+            </span>
+          </div>
           <button class="add-rule-btn" @click="addAttributeRule">+ 添加规则</button>
         </div>
         <div class="attr-rules">
@@ -141,8 +149,9 @@
             v-for="(rule, idx) in localConfig.userAttributeRules"
             :key="idx"
             class="attr-rule"
+            :class="{ 'rule-pii': isPIIField(rule.attribute) }"
           >
-            <select v-model="rule.attribute" class="attr-select">
+            <select v-model="rule.attribute" class="attr-select" :class="{ 'select-pii': isPIIField(rule.attribute) }">
               <option value="age">年龄</option>
               <option value="region">地域</option>
               <option value="device">设备类型</option>
@@ -150,6 +159,14 @@
               <option value="userLevel">用户等级</option>
               <option value="registerDays">注册天数</option>
               <option value="gender">性别</option>
+              <optgroup label="⚠️ 敏感字段（自动脱敏）">
+                <option value="phone">手机号</option>
+                <option value="email">邮箱</option>
+                <option value="id_card">身份证</option>
+                <option value="name">姓名</option>
+                <option value="ip">IP 地址</option>
+                <option value="birthday">生日</option>
+              </optgroup>
             </select>
             <select v-model="rule.operator" class="attr-select op">
               <option value="eq">等于</option>
@@ -231,13 +248,15 @@
 <script setup>
 import { ref, reactive, computed, watch } from 'vue'
 import { updateTrafficConfig } from '../services/api.js'
+import { isPIIField, maskTrafficRulePII, scanObjectForPII, defaultPIIMasker } from '../utils/piiMask.js'
 
 const props = defineProps({
   experimentId: { type: String, required: true },
-  config: { type: Object, default: null }
+  config: { type: Object, default: null },
+  autoMaskPII: { type: Boolean, default: true }
 })
 
-const emit = defineEmits(['updated'])
+const emit = defineEmits(['updated', 'pii-detected'])
 
 const localConfig = reactive({
   totalTraffic: 0,
@@ -257,12 +276,29 @@ const localConfig = reactive({
 })
 
 const saving = ref(false)
+const maskedConfig = ref(null)
+
+const piiFindings = computed(() => {
+  return scanObjectForPII({ userAttributeRules: localConfig.userAttributeRules })
+})
+
+const piiDetected = computed(() => piiFindings.value.length > 0)
 
 watch(() => props.config, (cfg) => {
   if (cfg) {
-    Object.assign(localConfig, JSON.parse(JSON.stringify(cfg)))
+    const parsed = JSON.parse(JSON.stringify(cfg))
+    if (props.autoMaskPII && parsed.userAttributeRules) {
+      parsed.userAttributeRules = parsed.userAttributeRules.map(rule => maskTrafficRulePII(rule))
+    }
+    Object.assign(localConfig, parsed)
   }
 }, { immediate: true, deep: true })
+
+watch(piiFindings, (findings) => {
+  if (findings.length > 0) {
+    emit('pii-detected', { findings, autoMasked: props.autoMaskPII })
+  }
+}, { deep: true })
 
 const totalGroupTraffic = computed(() => {
   return localConfig.groups.reduce((s, g) => s + Number(g.traffic || 0), 0)
@@ -312,11 +348,34 @@ function resetConfig() {
   }
 }
 
+function getMaskedConfig() {
+  const config = JSON.parse(JSON.stringify(localConfig))
+  if (props.autoMaskPII && config.userAttributeRules) {
+    config.userAttributeRules = config.userAttributeRules.map(rule => maskTrafficRulePII(rule))
+  }
+  return config
+}
+
+function exportMasked() {
+  const config = getMaskedConfig()
+  const findings = scanObjectForPII({ userAttributeRules: localConfig.userAttributeRules })
+  return {
+    config,
+    piiInfo: {
+      detected: findings.length > 0,
+      findings,
+      fields: findings.map(f => ({ field: f.field, type: f.piiType }))
+    }
+  }
+}
+
 async function saveConfig() {
   saving.value = true
   try {
-    await updateTrafficConfig(props.experimentId, JSON.parse(JSON.stringify(localConfig)))
-    emit('updated', localConfig)
+    const configToSave = getMaskedConfig()
+    maskedConfig.value = configToSave
+    await updateTrafficConfig(props.experimentId, configToSave)
+    emit('updated', configToSave)
   } finally {
     saving.value = false
   }
@@ -718,6 +777,49 @@ async function saveConfig() {
   justify-content: center;
 }
 .del-rule-btn:hover { background: #fecaca; }
+
+.pii-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 10px;
+  padding: 3px 8px;
+  font-size: 10px;
+  font-weight: 600;
+  color: #059669;
+  background: #d1fae5;
+  border-radius: 10px;
+  vertical-align: middle;
+}
+
+.pii-icon {
+  width: 12px;
+  height: 12px;
+}
+
+.rule-pii {
+  border-left: 3px solid #10b981 !important;
+  background: linear-gradient(to right, #ecfdf5, #f9fafb) !important;
+}
+
+.select-pii {
+  border-color: #10b981 !important;
+  background: #ecfdf5 !important;
+  color: #065f46 !important;
+}
+
+.rule-pii::before {
+  content: '🔒';
+  position: absolute;
+  right: 50px;
+  top: 50%;
+  transform: translateY(-50%);
+  font-size: 14px;
+}
+
+.attr-rule {
+  position: relative;
+}
 
 .filter-chips {
   display: flex;

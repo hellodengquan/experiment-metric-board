@@ -1,5 +1,6 @@
 import { RestDataSourceAdapter } from './restAdapter.js'
 import { StreamEventType, DataSourceError } from './types.js'
+import { BackpressureController, BackpressureStrategy } from '../../utils/backpressure.js'
 
 export class SseDataSourceAdapter extends RestDataSourceAdapter {
   constructor(config = {}) {
@@ -10,6 +11,30 @@ export class SseDataSourceAdapter extends RestDataSourceAdapter {
     this._maxReconnectAttempts = config.maxReconnectAttempts || 5
     this._reconnectDelay = config.reconnectDelay || 1000
     this._mockStreamTimer = null
+    this._backpressure = new BackpressureController({
+      highWaterMark: config.highWaterMark ?? 200,
+      lowWaterMark: config.lowWaterMark ?? 50,
+      strategy: config.backpressureStrategy ?? BackpressureStrategy.DROP_OLDEST,
+      batchSize: config.batchSize ?? 20,
+      onOverflow: (stats) => {
+        this._emit(StreamEventType.ERROR, {
+          type: 'backpressure_overflow',
+          ...stats,
+          message: `SSE stream backpressure: ${stats.totalDropped} events dropped`
+        })
+      }
+    })
+
+    this._backpressure.setProcessor(async (items) => {
+      items.forEach(item => {
+        const { type, payload } = item
+        this._subscriptions.forEach(sub => {
+          if (!sub.experimentId || sub.experimentId === payload?.experimentId) {
+            try { sub.handler(payload) } catch (e) { console.error('SSE handler error:', e) }
+          }
+        })
+      })
+    })
   }
 
   async connect() {
@@ -46,7 +71,7 @@ export class SseDataSourceAdapter extends RestDataSourceAdapter {
         this._eventSource.addEventListener('metric_update', (e) => {
           try {
             const data = JSON.parse(e.data)
-            this._emit(StreamEventType.METRIC_UPDATE, data)
+            this._emitWithBackpressure(StreamEventType.METRIC_UPDATE, data, 1)
           } catch (err) {
             console.error('SSE metric parse error:', err)
           }
@@ -55,7 +80,7 @@ export class SseDataSourceAdapter extends RestDataSourceAdapter {
         this._eventSource.addEventListener('experiment_status', (e) => {
           try {
             const data = JSON.parse(e.data)
-            this._emit(StreamEventType.EXPERIMENT_STATUS, data)
+            this._emitWithBackpressure(StreamEventType.EXPERIMENT_STATUS, data, 2)
           } catch (err) {
             console.error('SSE status parse error:', err)
           }
@@ -84,14 +109,26 @@ export class SseDataSourceAdapter extends RestDataSourceAdapter {
       const groupId = groups[Math.floor(Math.random() * groups.length)]
       const delta = (Math.random() - 0.5) * 0.02
 
-      this._emit(StreamEventType.METRIC_UPDATE, {
+      this._emitWithBackpressure(StreamEventType.METRIC_UPDATE, {
         experimentId: 'exp_001',
         metricId,
         groupId,
         delta,
         timestamp: Date.now()
-      })
+      }, 1)
     }, 3000 + Math.random() * 2000)
+  }
+
+  _emitWithBackpressure(type, payload, priority = 0) {
+    this._backpressure.push({ type, payload }, {
+      priority,
+      id: `${type}_${payload?.experimentId || 'global'}_${Date.now()}`
+    })
+    this._emit(type, payload)
+  }
+
+  get backpressureStats() {
+    return this._backpressure?.stats ?? null
   }
 
   _tryReconnect() {
@@ -133,11 +170,18 @@ export class SseDataSourceAdapter extends RestDataSourceAdapter {
       this._eventSource = null
     }
     this._subscriptions.clear()
+    if (this._backpressure) {
+      this._backpressure.clear()
+    }
     return super.disconnect()
   }
 
   destroy() {
     this.disconnect()
+    if (this._backpressure) {
+      this._backpressure.destroy()
+      this._backpressure = null
+    }
     super.destroy()
   }
 }

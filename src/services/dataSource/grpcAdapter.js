@@ -1,5 +1,6 @@
 import { SseDataSourceAdapter } from './sseAdapter.js'
 import { DataSourceError } from './types.js'
+import { BackpressureController, BackpressureStrategy } from '../../utils/backpressure.js'
 
 export class GrpcDataSourceAdapter extends SseDataSourceAdapter {
   constructor(config = {}) {
@@ -7,6 +8,7 @@ export class GrpcDataSourceAdapter extends SseDataSourceAdapter {
     this._grpcTransport = config.transport || 'grpc-web-text'
     this._stubs = {}
     this._streamInterceptors = []
+    this._streamBackpressures = new Map()
   }
 
   async connect() {
@@ -71,10 +73,33 @@ export class GrpcDataSourceAdapter extends SseDataSourceAdapter {
   _mockServerStream(method, requestMessage, options = {}) {
     const handlers = new Map()
     let cancelled = false
+    const streamId = `${method}_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`
+
+    const backpressure = new BackpressureController({
+      highWaterMark: options.highWaterMark ?? 150,
+      lowWaterMark: options.lowWaterMark ?? 40,
+      strategy: options.backpressureStrategy ?? BackpressureStrategy.DROP_OLDEST,
+      batchSize: options.batchSize ?? 15
+    })
+
+    this._streamBackpressures.set(streamId, backpressure)
+
+    backpressure.setProcessor(async (items) => {
+      items.forEach(item => {
+        if (cancelled) return
+        if (handlers.has('data')) {
+          handlers.get('data').forEach(h => {
+            try { h(item) } catch (e) { console.error('Stream handler error:', e) }
+          })
+        }
+      })
+    })
 
     const emit = (event, data) => {
       if (cancelled) return
-      if (handlers.has(event)) {
+      if (event === 'data') {
+        backpressure.push(data, { priority: data.priority ?? 0 })
+      } else if (handlers.has(event)) {
         handlers.get(event).forEach(h => {
           try { h(data) } catch (e) { console.error('Stream handler error:', e) }
         })
@@ -83,12 +108,15 @@ export class GrpcDataSourceAdapter extends SseDataSourceAdapter {
 
     const timer = setInterval(() => {
       if (cancelled) return
+      if (backpressure.stats.blocked) return
+
       const metricId = ['ctr', 'conversion', 'retention'][Math.floor(Math.random() * 3)]
       emit('data', {
         metricId,
         timestamp: Date.now(),
         value: Math.random() * 20 + 10,
-        confInterval: [0, 0]
+        confInterval: [0, 0],
+        backpressure: backpressure.stats
       })
     }, 2000)
 
@@ -101,8 +129,12 @@ export class GrpcDataSourceAdapter extends SseDataSourceAdapter {
       cancel() {
         cancelled = true
         clearInterval(timer)
-        emit('end', { reason: 'cancelled' })
-      }
+        backpressure.destroy()
+        this._streamBackpressures?.delete(streamId)
+        emit('end', { reason: 'cancelled', backpressureStats: backpressure.stats })
+      },
+      getBackpressureStats: () => backpressure.stats,
+      streamId
     }
   }
 
@@ -126,10 +158,20 @@ export class GrpcDataSourceAdapter extends SseDataSourceAdapter {
   }
 
   async disconnect() {
+    this._streamBackpressures.forEach(bp => bp.destroy())
+    this._streamBackpressures.clear()
     Object.values(this._stubs).forEach(stub => {
       if (stub.close) stub.close()
     })
     this._stubs = {}
     return super.disconnect()
+  }
+
+  getAllStreamStats() {
+    const stats = {}
+    this._streamBackpressures.forEach((bp, id) => {
+      stats[id] = bp.stats
+    })
+    return stats
   }
 }

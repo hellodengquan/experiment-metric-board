@@ -59,9 +59,24 @@
     </div>
 
     <div class="filter-combo" v-if="activeCount > 1">
-      <span class="combo-badge" :title="activeDims.join(' + ')">
+      <span class="combo-badge" :class="{ 'combo-warning': isHighRisk, 'combo-danger': isOverLimit }" :title="comboTooltip">
+        <svg v-if="isHighRisk" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="combo-icon">
+          <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
+          <line x1="12" y1="9" x2="12" y2="13"/>
+          <line x1="12" y1="17" x2="12.01" y2="17"/>
+        </svg>
         {{ activeCount }} 维组合
+        <span v-if="isHighRisk" class="combo-count">≈ {{ formattedCombinations }} 条</span>
       </span>
+    </div>
+
+    <div class="explosion-warning" v-if="isOverLimit" @click="showExplosionModal = true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="warn-icon">
+        <path d="M12 9v4"/>
+        <path d="M12 17h.01"/>
+        <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
+      </svg>
+      <span>组合数超限（{{ formattedCombinations }}）</span>
     </div>
 
     <button class="reset-btn" @click="reset">
@@ -75,7 +90,7 @@
 </template>
 
 <script setup>
-import { computed } from 'vue'
+import { ref, computed } from 'vue'
 
 const props = defineProps({
   modelValue: {
@@ -85,12 +100,89 @@ const props = defineProps({
   dimensions: {
     type: Object,
     default: () => ({ versions: [], channels: [], cohorts: [], funnels: [] })
+  },
+  maxCombinations: {
+    type: Number,
+    default: 50
+  },
+  warnCombinations: {
+    type: Number,
+    default: 20
   }
 })
-const emit = defineEmits(['update:modelValue'])
+const emit = defineEmits(['update:modelValue', 'explosion-warning'])
+
+const showExplosionModal = ref(false)
+
+const DIMENSION_CONFIG = {
+  version: { label: '版本', key: 'versions', values: props.dimensions.versions || [] },
+  channel: { label: '渠道', key: 'channels', values: props.dimensions.channels || [] },
+  cohort: { label: '用户群', key: 'cohorts', values: props.dimensions.cohorts || [] },
+  funnel: { label: '漏斗', key: 'funnels', values: props.dimensions.funnels || [] }
+}
 
 function onChange(key, value) {
-  emit('update:modelValue', { ...props.modelValue, [key]: value })
+  const newValue = { ...props.modelValue, [key]: value }
+  const projectedCount = calculateCombinations(newValue)
+
+  if (projectedCount > props.maxCombinations) {
+    emit('explosion-warning', {
+      type: 'rejected',
+      dimension: key,
+      value,
+      projectedCount,
+      maxCombinations: props.maxCombinations
+    })
+    return
+  }
+
+  emit('update:modelValue', newValue)
+
+  if (projectedCount > props.warnCombinations) {
+    emit('explosion-warning', {
+      type: 'warn',
+      projectedCount,
+      warnCombinations: props.warnCombinations,
+      suggestions: getOptimizationSuggestions(newValue)
+    })
+  }
+}
+
+function calculateCombinations(filter) {
+  let count = 1
+  Object.entries(filter).forEach(([key, value]) => {
+    if (value && value !== 'all') {
+      if (Array.isArray(value)) {
+        count *= value.length
+      } else {
+        const values = DIMENSION_CONFIG[key]?.values || []
+        count *= Math.max(1, values.length)
+      }
+    }
+  })
+  return count
+}
+
+function getOptimizationSuggestions(filter) {
+  const suggestions = []
+  const activeDims = Object.entries(filter).filter(([k, v]) => v && v !== 'all')
+
+  if (activeDims.length > 2) {
+    suggestions.push(`减少维度数量：当前 ${activeDims.length} 维，建议不超过 2 维`)
+  }
+
+  activeDims.forEach(([key]) => {
+    const values = DIMENSION_CONFIG[key]?.values || []
+    if (values.length > 5) {
+      suggestions.push(`${DIMENSION_CONFIG[key].label} 维度值较多（${values.length} 个），建议合并或筛选重点值`)
+    }
+  })
+
+  if (activeDims.length === 4) {
+    suggestions.push('建议先固定版本/渠道，再看 cohort 和漏斗的交叉')
+  }
+
+  return suggestions
 }
 
 function reset() {
@@ -100,7 +192,33 @@ function reset() {
     cohort: 'all',
     funnel: 'all'
   })
+  showExplosionModal.value = false
 }
+
+const estimatedCombinations = computed(() => calculateCombinations(props.modelValue))
+
+const isHighRisk = computed(() => estimatedCombinations.value >= props.warnCombinations)
+
+const isOverLimit = computed(() => estimatedCombinations.value > props.maxCombinations)
+
+const formattedCombinations = computed(() => {
+  const n = estimatedCombinations.value
+  if (n >= 10000) return (n / 10000).toFixed(1) + '万'
+  if (n >= 1000) return (n / 1000).toFixed(1) + 'k'
+  return n.toString()
+})
+
+const comboTooltip = computed(() => {
+  const parts = [`${activeDims.value.join(' + ')} 组合`]
+  parts.push(`预估组合数：${estimatedCombinations.value} 条`)
+  if (isHighRisk.value) {
+    parts.push('⚠️ 组合数较多，可能导致图表加载缓慢')
+  }
+  if (isOverLimit.value) {
+    parts.push(`❌ 超出最大限制 ${props.maxCombinations} 条`)
+  }
+  return parts.join('\n')
+})
 
 const activeCount = computed(() => {
   const dims = ['version', 'channel', 'cohort', 'funnel']
@@ -185,6 +303,7 @@ const activeDims = computed(() => {
 .combo-badge {
   display: inline-flex;
   align-items: center;
+  gap: 4px;
   padding: 4px 10px;
   font-size: 11px;
   font-weight: 600;
@@ -192,6 +311,54 @@ const activeDims = computed(() => {
   background: linear-gradient(135deg, #dbeafe, #bfdbfe);
   border-radius: 20px;
   cursor: help;
+}
+
+.combo-badge.combo-warning {
+  color: #b45309;
+  background: linear-gradient(135deg, #fef3c7, #fde68a);
+}
+
+.combo-badge.combo-danger {
+  color: #991b1b;
+  background: linear-gradient(135deg, #fee2e2, #fecaca);
+}
+
+.combo-icon {
+  width: 12px;
+  height: 12px;
+}
+
+.combo-count {
+  font-size: 10px;
+  opacity: 0.85;
+}
+
+.explosion-warning {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #991b1b;
+  background: linear-gradient(135deg, #fee2e2, #fecaca);
+  border-radius: 20px;
+  cursor: pointer;
+  animation: pulse 2s ease-in-out infinite;
+}
+
+.warn-icon {
+  width: 14px;
+  height: 14px;
+}
+
+@keyframes pulse {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.4);
+  }
+  50% {
+    box-shadow: 0 0 0 4px rgba(239, 68, 68, 0);
+  }
 }
 
 .reset-btn {

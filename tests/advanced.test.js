@@ -42,10 +42,10 @@ describe('Wilson Score 置信区间', () => {
       expect(Math.abs(wu - nu)).toBeLessThan(0.01)
     })
 
-    it('边界情况：n=0 返回 NaN', () => {
+    it('边界情况：n=0 返回 [0, 1] 完整区间', () => {
       const [lower, upper] = wilsonScoreInterval(0, 0)
-      expect(Number.isNaN(lower)).toBe(true)
-      expect(Number.isNaN(upper)).toBe(true)
+      expect(lower).toBe(0)
+      expect(upper).toBe(1)
     })
 
     it('边界情况：successes=0 仍然返回有效区间', () => {
@@ -644,7 +644,8 @@ describe('并发竞争测试', () => {
   it('并发去重仍然正确计数', async () => {
     const manager = new AlertManager({
       dedupWindow: 60000,
-      throttleLimit: 100
+      throttleLimit: 100,
+      enableEscalation: false
     })
 
     const payload = { experimentId: 'exp_001', metricId: 'ctr', groupId: 'g_a' }
