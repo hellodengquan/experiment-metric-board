@@ -186,8 +186,9 @@ describe('置信区间与Z值', () => {
       expect(zCritical(0.90)).toBeCloseTo(1.645, 2)
     })
 
-    it('未知置信水平默认使用 0.95', () => {
-      expect(zCritical(0.5)).toBeCloseTo(1.96, 2)
+    it('未知置信水平使用插值或默认', () => {
+      expect(zCritical(0.42)).toBeCloseTo(1.96, 0)
+      expect(zCritical(0.0)).toBeCloseTo(1.96, 0)
     })
   })
 

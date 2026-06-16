@@ -129,6 +129,77 @@
       </div>
 
       <div class="config-section">
+        <div class="section-header-row">
+          <div class="section-label">用户属性细粒度切分</div>
+          <button class="add-rule-btn" @click="addAttributeRule">+ 添加规则</button>
+        </div>
+        <div class="attr-rules">
+          <div v-if="localConfig.userAttributeRules.length === 0" class="empty-rules">
+            暂无属性规则，点击上方按钮添加
+          </div>
+          <div
+            v-for="(rule, idx) in localConfig.userAttributeRules"
+            :key="idx"
+            class="attr-rule"
+          >
+            <select v-model="rule.attribute" class="attr-select">
+              <option value="age">年龄</option>
+              <option value="region">地域</option>
+              <option value="device">设备类型</option>
+              <option value="os">操作系统</option>
+              <option value="userLevel">用户等级</option>
+              <option value="registerDays">注册天数</option>
+              <option value="gender">性别</option>
+            </select>
+            <select v-model="rule.operator" class="attr-select op">
+              <option value="eq">等于</option>
+              <option value="neq">不等于</option>
+              <option value="gt">大于</option>
+              <option value="gte">大于等于</option>
+              <option value="lt">小于</option>
+              <option value="lte">小于等于</option>
+              <option value="between">介于</option>
+              <option value="in">包含</option>
+              <option value="notIn">不包含</option>
+            </select>
+            <template v-if="rule.operator === 'between'">
+              <input
+                type="text"
+                v-model="rule.value[0]"
+                class="attr-input"
+                placeholder="起始"
+              />
+              <span class="attr-sep">~</span>
+              <input
+                type="text"
+                v-model="rule.value[1]"
+                class="attr-input"
+                placeholder="结束"
+              />
+            </template>
+            <template v-else-if="rule.operator === 'in' || rule.operator === 'notIn'">
+              <input
+                type="text"
+                :value="Array.isArray(rule.value) ? rule.value.join(', ') : rule.value"
+                @input="rule.value = $event.target.value.split(',').map(s => s.trim()).filter(Boolean)"
+                class="attr-input wide"
+                placeholder="多个值用逗号分隔"
+              />
+            </template>
+            <template v-else>
+              <input
+                type="text"
+                v-model="rule.value"
+                class="attr-input"
+                placeholder="值"
+              />
+            </template>
+            <button class="del-rule-btn" @click="removeAttributeRule(idx)" title="删除">×</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="config-section">
         <div class="section-label">实验过滤条件</div>
         <div class="filter-chips">
           <div class="filter-chip">
@@ -177,6 +248,7 @@ const localConfig = reactive({
     rollbackOnNegative: true,
     autoPauseThreshold: -0.05
   },
+  userAttributeRules: [],
   filters: {
     minVersion: '1.0.0',
     regions: [],
@@ -220,6 +292,18 @@ function addStage() {
 
 function removeStage(idx) {
   localConfig.grayStrategy.stages.splice(idx, 1)
+}
+
+function addAttributeRule() {
+  localConfig.userAttributeRules.push({
+    attribute: 'age',
+    operator: 'between',
+    value: [18, 45]
+  })
+}
+
+function removeAttributeRule(idx) {
+  localConfig.userAttributeRules.splice(idx, 1)
 }
 
 function resetConfig() {
@@ -537,6 +621,103 @@ async function saveConfig() {
   border-radius: 6px;
   font-family: 'SF Mono', Monaco, monospace;
 }
+
+.section-header-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 12px;
+}
+
+.add-rule-btn {
+  padding: 6px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #3b82f6;
+  background: #eff6ff;
+  border: 1px dashed #93c5fd;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.add-rule-btn:hover { background: #dbeafe; }
+
+.attr-rules {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.empty-rules {
+  padding: 20px;
+  text-align: center;
+  font-size: 12px;
+  color: #9ca3af;
+  background: #fafafa;
+  border-radius: 8px;
+  border: 1px dashed #e5e7eb;
+}
+
+.attr-rule {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  background: #f9fafb;
+  border-radius: 10px;
+  border: 1px solid #f3f4f6;
+}
+
+.attr-select {
+  padding: 6px 10px;
+  font-size: 12px;
+  border: 1px solid #e5e7eb;
+  border-radius: 6px;
+  background: white;
+  color: #1f2937;
+  cursor: pointer;
+  appearance: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 24 24' fill='none' stroke='%236b7280' stroke-width='3'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  padding-right: 28px;
+}
+
+.attr-select.op { min-width: 80px; }
+
+.attr-input {
+  flex: 1;
+  min-width: 60px;
+  padding: 6px 10px;
+  font-size: 12px;
+  border: 1px solid #e5e7eb;
+  border-radius: 6px;
+  font-family: 'SF Mono', Monaco, monospace;
+}
+
+.attr-input.wide { flex: 2; }
+
+.attr-sep {
+  font-size: 12px;
+  color: #9ca3af;
+}
+
+.del-rule-btn {
+  width: 26px;
+  height: 26px;
+  border: none;
+  background: #fee2e2;
+  color: #ef4444;
+  border-radius: 6px;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  transition: all 0.15s;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.del-rule-btn:hover { background: #fecaca; }
 
 .filter-chips {
   display: flex;

@@ -1,4 +1,11 @@
 import { StreamEvent, DataSourceError } from './types.js'
+import {
+  NetworkQualityMonitor,
+  getNetworkQualityMonitor,
+  adaptiveBackoffDelay,
+  adaptiveMaxRetries,
+  NetworkQualityLevel
+} from '../../utils/networkQuality.js'
 
 export class BaseDataSourceAdapter {
   constructor(config = {}) {
@@ -6,10 +13,14 @@ export class BaseDataSourceAdapter {
       timeout: 8000,
       maxRetries: 2,
       baseUrl: '/api/v1',
+      adaptiveRetry: config.adaptiveRetry !== false,
       ...config
     }
     this._listeners = new Map()
     this._connected = false
+    this._qualityMonitor = this.config.adaptiveRetry
+      ? getNetworkQualityMonitor()
+      : null
   }
 
   get connected() {
@@ -92,17 +103,48 @@ export class BaseDataSourceAdapter {
     return new Promise(resolve => setTimeout(resolve, ms))
   }
 
-  async _retry(fn, { retries = this.config.maxRetries, baseDelay = 300, backoff = 'exponential' } = {}) {
+  get networkQuality() {
+    return this._qualityMonitor?.quality || NetworkQualityLevel.UNKNOWN
+  }
+
+  _recordRequestResult(success, rtt = null) {
+    if (this._qualityMonitor) {
+      this._qualityMonitor.recordRequest(success, rtt)
+    }
+  }
+
+  async _retry(fn, { retries, baseDelay = 300, backoff = 'adaptive' } = {}) {
+    let actualRetries = retries
+    if (actualRetries === undefined && this.config.adaptiveRetry && this._qualityMonitor) {
+      actualRetries = adaptiveMaxRetries(this._qualityMonitor.quality)
+    } else if (actualRetries === undefined) {
+      actualRetries = this.config.maxRetries
+    }
+
     let lastError = null
-    for (let attempt = 0; attempt <= retries; attempt++) {
+    let totalStartTime = performance.now()
+
+    for (let attempt = 0; attempt <= actualRetries; attempt++) {
+      const startTime = performance.now()
       try {
-        return await fn()
+        const result = await fn()
+        const rtt = performance.now() - startTime
+        this._recordRequestResult(true, rtt)
+        return result
       } catch (e) {
         lastError = e
-        if (attempt < retries && (e.retryable !== false)) {
-          const delay = backoff === 'exponential'
-            ? baseDelay * Math.pow(2, attempt)
-            : baseDelay * (attempt + 1)
+        const rtt = performance.now() - startTime
+        this._recordRequestResult(false, rtt)
+
+        if (attempt < actualRetries && e.retryable !== false) {
+          let delay
+          if (backoff === 'adaptive' && this._qualityMonitor) {
+            delay = adaptiveBackoffDelay(baseDelay, attempt, this._qualityMonitor.quality)
+          } else if (backoff === 'exponential') {
+            delay = baseDelay * Math.pow(2, attempt)
+          } else {
+            delay = baseDelay * (attempt + 1)
+          }
           await this._delay(delay)
         } else {
           break

@@ -12,6 +12,7 @@
         <option v-for="v in dimensions.versions" :key="v" :value="v">{{ v }}</option>
       </select>
     </div>
+
     <div class="filter-item">
       <span class="filter-label">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="label-icon">
@@ -25,6 +26,44 @@
         <option v-for="c in dimensions.channels" :key="c" :value="c">{{ c }}</option>
       </select>
     </div>
+
+    <div class="filter-item">
+      <span class="filter-label">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="label-icon">
+          <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/>
+          <circle cx="9" cy="7" r="4"/>
+          <path d="M23 21v-2a4 4 0 0 0-3-3.87"/>
+          <path d="M16 3.13a4 4 0 0 1 0 7.75"/>
+        </svg>
+        用户群
+      </span>
+      <select class="filter-select" :value="modelValue.cohort" @change="onChange('cohort', $event.target.value)">
+        <option value="all">全部用户</option>
+        <option v-for="c in dimensions.cohorts" :key="c" :value="c">{{ c }}</option>
+      </select>
+    </div>
+
+    <div class="filter-item">
+      <span class="filter-label">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="label-icon">
+          <line x1="12" y1="5" x2="12" y2="19"/>
+          <path d="M19 12l-7 7-7-7"/>
+          <polyline points="5 7 12 7 19 7"/>
+        </svg>
+        漏斗阶段
+      </span>
+      <select class="filter-select" :value="modelValue.funnel" @change="onChange('funnel', $event.target.value)">
+        <option value="all">全部漏斗</option>
+        <option v-for="f in dimensions.funnels" :key="f" :value="f">{{ f }}</option>
+      </select>
+    </div>
+
+    <div class="filter-combo" v-if="activeCount > 1">
+      <span class="combo-badge" :title="activeDims.join(' + ')">
+        {{ activeCount }} 维组合
+      </span>
+    </div>
+
     <button class="reset-btn" @click="reset">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="reset-icon">
         <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
@@ -36,6 +75,8 @@
 </template>
 
 <script setup>
+import { computed } from 'vue'
+
 const props = defineProps({
   modelValue: {
     type: Object,
@@ -43,7 +84,7 @@ const props = defineProps({
   },
   dimensions: {
     type: Object,
-    default: () => ({ versions: [], channels: [] })
+    default: () => ({ versions: [], channels: [], cohorts: [], funnels: [] })
   }
 })
 const emit = defineEmits(['update:modelValue'])
@@ -53,8 +94,30 @@ function onChange(key, value) {
 }
 
 function reset() {
-  emit('update:modelValue', { version: 'all', channel: 'all' })
+  emit('update:modelValue', {
+    version: 'all',
+    channel: 'all',
+    cohort: 'all',
+    funnel: 'all'
+  })
 }
+
+const activeCount = computed(() => {
+  const dims = ['version', 'channel', 'cohort', 'funnel']
+  return dims.filter(d => props.modelValue[d] && props.modelValue[d] !== 'all').length
+})
+
+const activeDims = computed(() => {
+  const labels = {
+    version: '版本',
+    channel: '渠道',
+    cohort: '用户群',
+    funnel: '漏斗'
+  }
+  return Object.entries(props.modelValue)
+    .filter(([k, v]) => v && v !== 'all')
+    .map(([k]) => labels[k] || k)
+})
 </script>
 
 <style scoped>
@@ -115,6 +178,22 @@ function reset() {
   box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.1);
 }
 
+.filter-combo {
+  margin-left: 4px;
+}
+
+.combo-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #1d4ed8;
+  background: linear-gradient(135deg, #dbeafe, #bfdbfe);
+  border-radius: 20px;
+  cursor: help;
+}
+
 .reset-btn {
   display: inline-flex;
   align-items: center;
@@ -140,5 +219,23 @@ function reset() {
 .reset-icon {
   width: 13px;
   height: 13px;
+}
+
+@media (max-width: 640px) {
+  .dim-filter {
+    padding: 12px;
+    gap: 10px;
+  }
+
+  .filter-item {
+    flex: 1 1 45%;
+    min-width: 140px;
+  }
+
+  .reset-btn {
+    margin-left: 0;
+    width: 100%;
+    justify-content: center;
+  }
 }
 </style>

@@ -129,6 +129,37 @@
             <option :value="4">4 组</option>
           </select>
         </div>
+
+        <div class="param-field">
+          <label class="param-label">多重检验校正</label>
+          <select v-model="correctionMethod" class="param-select">
+            <option value="none">不校正</option>
+            <option value="bonferroni">Bonferroni 校正</option>
+            <option value="fdr">FDR (Benjamini-Hochberg)</option>
+          </select>
+        </div>
+
+        <div class="param-field" v-if="correctionMethod !== 'none'">
+          <label class="param-label">比较次数 m</label>
+          <div class="param-input-row">
+            <input
+              type="number"
+              v-model.number="numComparisons"
+              class="param-input"
+              step="1"
+              min="2"
+              max="100"
+            />
+          </div>
+        </div>
+      </div>
+
+      <div class="correction-hint" v-if="correctionMethod !== 'none'">
+        <span class="hint-icon">ℹ</span>
+        <span class="hint-text">
+          校正后 α = {{ formattedAdjustedAlpha }}
+          (原始 α = {{ alpha }})
+        </span>
       </div>
 
       <div class="result-card" :class="{ valid: resultValid }">
@@ -174,6 +205,11 @@ import {
   sampleSizeMean,
   minimalDetectableEffect,
   minimalDetectableEffectProportion,
+  sampleSizeProportionAdjusted,
+  sampleSizeMeanAdjusted,
+  minimalDetectableEffectAdjusted,
+  minimalDetectableEffectProportionAdjusted,
+  adjustedAlpha,
   formatNumber
 } from '../utils/statistics.js'
 
@@ -189,14 +225,35 @@ const sampleSize = ref(10000)
 const groupCount = ref(1)
 const totalTrafficPercent = ref(30)
 const dailyActiveUsers = ref(100000)
+const correctionMethod = ref('none')
+const numComparisons = ref(3)
+
+const effectiveNumTests = computed(() => {
+  if (correctionMethod.value === 'none') return 1
+  return Math.max(2, numComparisons.value || 2)
+})
+
+const formattedAdjustedAlpha = computed(() => {
+  const adj = adjustedAlpha(alpha.value, effectiveNumTests.value, correctionMethod.value)
+  return Number.isNaN(adj) ? '-' : adj.toFixed(5)
+})
 
 const requiredSampleSize = computed(() => {
+  const n = effectiveNumTests.value
+  const method = correctionMethod.value
+
   if (metricType.value === 'proportion') {
     const p1 = baseProportion.value / 100
     const p2 = (baseProportion.value + targetDeltaPct.value) / 100
-    return sampleSizeProportion(p1, p2, alpha.value, power.value)
+    if (method === 'none' || n <= 1) {
+      return sampleSizeProportion(p1, p2, alpha.value, power.value)
+    }
+    return sampleSizeProportionAdjusted(p1, p2, alpha.value, power.value, n, method)
   } else {
-    return sampleSizeMean(targetDelta.value, sigma.value, alpha.value, power.value)
+    if (method === 'none' || n <= 1) {
+      return sampleSizeMean(targetDelta.value, sigma.value, alpha.value, power.value)
+    }
+    return sampleSizeMeanAdjusted(targetDelta.value, sigma.value, alpha.value, power.value, n, method)
   }
 })
 
@@ -215,11 +272,20 @@ const daysNeeded = computed(() => {
 
 const mdeValue = computed(() => {
   if (mode.value !== 'mde') return NaN
+  const n = effectiveNumTests.value
+  const method = correctionMethod.value
+
   if (metricType.value === 'proportion') {
     const p = baseProportion.value / 100
-    return minimalDetectableEffectProportion(sampleSize.value, p, alpha.value, power.value)
+    if (method === 'none' || n <= 1) {
+      return minimalDetectableEffectProportion(sampleSize.value, p, alpha.value, power.value)
+    }
+    return minimalDetectableEffectProportionAdjusted(sampleSize.value, p, alpha.value, power.value, n, method)
   } else {
-    return minimalDetectableEffect(sampleSize.value, sigma.value, alpha.value, power.value)
+    if (method === 'none' || n <= 1) {
+      return minimalDetectableEffect(sampleSize.value, sigma.value, alpha.value, power.value)
+    }
+    return minimalDetectableEffectAdjusted(sampleSize.value, sigma.value, alpha.value, power.value, n, method)
   }
 })
 
@@ -416,6 +482,29 @@ function applyPreset(type) {
   font-size: 13px;
   color: #6b7280;
   font-weight: 600;
+}
+
+.correction-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  background: #fef3c7;
+  border: 1px solid #fcd34d;
+  border-radius: 10px;
+  margin-bottom: 16px;
+  font-size: 12px;
+  color: #92400e;
+}
+
+.hint-icon {
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.hint-text {
+  font-weight: 600;
+  font-family: 'SF Mono', Monaco, monospace;
 }
 
 .result-card {
